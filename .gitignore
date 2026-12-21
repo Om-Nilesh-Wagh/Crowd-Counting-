@@ -1,0 +1,20 @@
+# Python environments and caches
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Results and videos (large; not source code)
+out/
+*.mp4
+*.avi
+*.mkv
+*.mov
+*_tracks.txt
+*.log
+
+# Editor / OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,9 @@
+# CPU-only. Tested with Python 3.10 (Linux) and 3.11 (Windows).
+# For an NVIDIA GPU (--device cuda), see README.md.
+# CPU builds of torch/torchvision (much smaller download than the CUDA ones):
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.5.1
+torchvision==0.20.1
+boxmot==22.0.0
+opencv-python==4.11.0.86
+numpy==2.2.6
