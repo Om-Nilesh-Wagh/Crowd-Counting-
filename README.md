@@ -1,7 +1,8 @@
-# People-R-People + BoT-SORT person tracking
+# Person detection + BoT-SORT tracking
 
-Detects people in drone or CCTV video with the People-R-People Darknet/YOLO model
-(fine-tuned on VisDrone) and tracks them with BoT-SORT (motion and box overlap only, no appearance ReID model).
+Detects people in drone or CCTV video with People-R-People or RF-DETR, then tracks them with
+BoT-SORT (motion and box overlap only, no appearance ReID model). Optional SAHI sliced inference
+helps detect small people by processing overlapping tiles.
 
 ## Contents
 
@@ -36,6 +37,9 @@ python track_persons_prp_botsort.py --source video.mp4 --output out/video_tracke
 python track_persons_prp_botsort.py --source rtsp://user:pass@ip:554/stream1    # live stream
 python track_persons_prp_botsort.py --source 0                                  # webcam
 python track_persons_prp_botsort.py --source video.mp4 --weights models/people-r-people_uav.weights  # UAV weights
+python track_persons_prp_botsort.py --source video.mp4 --sahi                   # People-R-People + SAHI tiles
+python track_persons_prp_botsort.py --source video.mp4 --model rfdetr            # RF-DETR, local default checkpoint
+python track_persons_prp_botsort.py --source video.mp4 --model rfdetr --sahi     # RF-DETR + SAHI tiles
 ```
 
 RTSP streams are read over TCP (also on Windows), which avoids lost frames over VPNs and Wi-Fi.
@@ -44,12 +48,13 @@ Put the URL in quotes; encode special characters in the password (`@` → `%40`)
 The script finds the files in `models/` by itself, so you can run it from any directory.
 
 Outputs (only with `--output`):
-- `<name>.mp4`: video with boxes and track IDs drawn on
+- `<name>.mp4`: video with a smoothed people count overlaid
 - `<name>_tracks.txt`: tracks in MOT format, one line per box:
   `frame,id,x,y,w,h,conf,-1,-1,-1` (frame numbers start at 1)
 
-Live view: `--display auto` (default) opens a window if there is a screen, otherwise
-it streams to http://localhost:8080. Use `--display none` for no live view.
+Live view: `--display auto` (default) opens a resizable desktop window if there is a screen, otherwise
+it streams to http://localhost:8080. Use `--fullscreen` to make the OpenCV window fullscreen or
+`--display none` for no live view. The browser view fills the viewport while preserving the video aspect ratio.
 
 ## Useful options
 
@@ -57,10 +62,35 @@ it streams to http://localhost:8080. Use `--display none` for no live view.
 |---|---|---|
 | `--input-size` | 896 | Smaller is faster but misses small people; 640 is a good trade-off, 416 misses about half in drone video |
 | `--weights` | VisDrone weights | Use `models/people-r-people_uav.weights` for the UAV model |
-| `--conf` | 0.3 | Lower it (e.g. 0.2) to keep tiny people detected |
+| `--conf` | 0.3 | Lower it (e.g. 0.2) to detect more faint or small people; this also lowers the tracker start threshold and can add false positives |
+| `--count-update-interval` | 1.0 | Minimum seconds between displayed count changes; raise it for slower updates |
 | `--track-buffer` | 60 | Frames a lost track is kept; raise it to reduce ID switches |
 | `--device` | cpu | `cpu` = OpenCV DNN; `cuda` = NVIDIA GPU via PyTorch (same detections, see below) |
 | `--half` | off | With `--device cuda`: run the model in FP16. Was slower on a GTX 1650; benchmark before using |
+| `--model` | prp | `prp` = People-R-People; `rfdetr` = RF-DETR |
+| `--rfdetr-weights` | `finetuned_rfdetr.pth` | Local RF-DETR checkpoint; omit or point to a missing file to use the selected model's pretrained weights |
+| `--rfdetr-variant` | Base | RF-DETR architecture matching the checkpoint: Nano, Small, Medium, Base, or Large |
+| `--rfdetr-image-size` | 560 | RF-DETR inference resolution; match the value used to fine-tune the checkpoint |
+| `--sahi` | off | Run sliced inference with SAHI. Works with either detector |
+| `--slice-size` | 640 | SAHI tile width and height, in pixels |
+| `--slice-overlap` | 0.2 | SAHI overlap ratio, from 0 to less than 1 |
+
+### SAHI and RF-DETR setup
+
+Install the optional packages in the active environment:
+
+```
+python -m pip install sahi rfdetr
+```
+
+RF-DETR requires Python 3.11 or newer. The `finetuned_rfdetr.pth` file in the project root is
+used by default when present; set `--rfdetr-variant` and `--rfdetr-image-size` to match how that
+checkpoint was trained. SAHI can also run RF-DETR without a local checkpoint by loading the
+selected model's pretrained weights.
+
+For dense or distant crowds, start with `--sahi --slice-size 640 --slice-overlap 0.2`. Smaller
+tiles can improve the effective detail per person but increase inference time. SAHI merges
+overlapping tile detections before they are passed to BoT-SORT.
 
 ## NVIDIA GPU (optional)
 

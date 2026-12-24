@@ -1,6 +1,6 @@
 """
-Live person detection (People-R-People, Darknet/YOLO via OpenCV DNN) + tracking (BoT-SORT, boxmot)
-on a video file or RTSP stream.
+Live person detection (People-R-People or RF-DETR, optionally with SAHI slicing) + tracking
+(BoT-SORT, boxmot) on a video file or RTSP stream.
 
 Usage:
     python track_persons_prp_botsort.py --source /path/video.mp4
@@ -19,12 +19,14 @@ Live view (--display):
 Press q in the window / Ctrl+C in the terminal to stop.
 
 Saved only if --output is given:
-    <output>.mp4          annotated video
+    <output>.mp4          video with a smoothed person count overlaid
     <output>_tracks.txt   MOT format: frame,id,x,y,w,h,conf,-1,-1,-1  (frame is 1-based)
 """
 import argparse
+from collections import deque
 import os
 import sys
+from statistics import median
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -61,16 +63,33 @@ def parse_args():
     p.add_argument("--source", required=True, help="video file, rtsp://... / http://... URL, or webcam index")
     p.add_argument("--output", default=None, help="save annotated video here (optional)")
     p.add_argument("--display", default="auto", choices=["auto", "window", "web", "none"])
+    p.add_argument("--fullscreen", action="store_true", help="open the OpenCV view fullscreen (default is a normal window)")
     p.add_argument("--port", type=int, default=8080, help="port for --display web")
     p.add_argument("--host", default="127.0.0.1", help="bind address for --display web (0.0.0.0 = LAN)")
-    p.add_argument("--max-width", type=int, default=1280, help="downscale the live view to this width")
+    p.add_argument("--max-width", type=int, default=1280,
+                   help="maximum width for the live window or browser view")
     p.add_argument("--cfg", default=str(PRP_CFG), help="Darknet .cfg")
     p.add_argument("--weights", default=str(PRP_WEIGHTS), help="Darknet .weights (must match --cfg)")
     p.add_argument("--input-size", type=int, default=896, help="network input size (multiple of 32)")
     p.add_argument("--device", default="cpu", choices=["cpu", "cuda"],
                    help="cpu = OpenCV DNN; cuda = NVIDIA GPU via PyTorch (needs the CUDA build of torch)")
     p.add_argument("--half", action="store_true", help="with --device cuda: run the model in FP16")
-    p.add_argument("--conf", type=float, default=0.3, help="detector score threshold")
+    p.add_argument("--model", choices=["prp", "rfdetr"], default="prp",
+                   help="detector: existing People-R-People Darknet model or local RF-DETR")
+    p.add_argument("--rfdetr-weights", default=str(HERE / "finetuned_rfdetr.pth"),
+                   help="RF-DETR checkpoint (default: finetuned_rfdetr.pth if present)")
+    p.add_argument("--rfdetr-variant", choices=["Nano", "Small", "Medium", "Base", "Large"], default="Base",
+                   help="RF-DETR architecture matching the checkpoint (default: Base)")
+    p.add_argument("--rfdetr-image-size", type=int, default=560,
+                   help="RF-DETR inference resolution; must match the fine-tuned checkpoint")
+    p.add_argument("--sahi", action="store_true", help="use SAHI sliced inference for small objects")
+    p.add_argument("--slice-size", type=int, default=640, help="SAHI tile height and width in pixels")
+    p.add_argument("--slice-overlap", type=float, default=0.2,
+                   help="SAHI overlap ratio on each tile edge (0 to less than 1)")
+    p.add_argument("--conf", type=float, default=0.3,
+                   help="detector and new-track score threshold; lower to detect more people (may add false positives)")
+    p.add_argument("--count-update-interval", type=float, default=1.0,
+                   help="minimum seconds between displayed count updates")
     p.add_argument("--nms", type=float, default=0.45, help="NMS IoU threshold")
     p.add_argument("--track-buffer", type=int, default=60, help="frames to keep lost tracks")
     p.add_argument("--cmc", default="sof", help="camera motion compensation: sof/ecc/orb/sift")
@@ -151,7 +170,10 @@ class MJPEGServer:
 
             def do_GET(self):
                 if self.path != "/stream":
-                    page = b'<html><body style="margin:0;background:#111"><img src="/stream" style="max-width:100%;height:auto"></body></html>'
+                    page = (b'<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">'
+                            b'<style>html,body{width:100%;height:100%;margin:0;background:#101418;overflow:hidden}'
+                            b'img{display:block;width:100vw;height:100vh;object-fit:contain}</style></head>'
+                            b'<body><img src="/stream" alt="Live crowd count"></body></html>')
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html")
                     self.end_headers()
@@ -241,20 +263,134 @@ def detect_persons(detect, frame_bgr, conf, nms):
     return np.hstack([xyxy[keep], sc, cls]).astype(np.float32)
 
 
-BOX_COLOR = (0, 255, 0)  # green (OpenCV uses BGR order)
+def load_sahi_detector(args):
+    """Create a SAHI model adapter for the selected detector."""
+    try:
+        from sahi import AutoDetectionModel
+        from sahi.models.base import DetectionModel
+        from sahi.prediction import ObjectPrediction
+        from sahi.predict import get_prediction, get_sliced_prediction
+    except ImportError as exc:
+        raise SystemExit("SAHI is required for RF-DETR and --sahi. Install it with: pip install sahi") from exc
+
+    if args.model == "rfdetr":
+        weights = Path(args.rfdetr_weights)
+        if args.device == "cuda":
+            import torch
+            if not torch.cuda.is_available():
+                raise SystemExit(f"--device cuda requested, but torch {torch.__version__} cannot use CUDA")
+        try:
+            detection_model = AutoDetectionModel.from_pretrained(
+                model_type="roboflow",
+                model=f"RFDETR{args.rfdetr_variant}",
+                model_path=str(weights) if weights.is_file() else None,
+                category_mapping={"0": "person"},
+                image_size=args.rfdetr_image_size,
+                confidence_threshold=args.conf,
+                device="cuda:0" if args.device == "cuda" else "cpu",
+            )
+        except (ImportError, ModuleNotFoundError) as exc:
+            raise SystemExit("RF-DETR requires the rfdetr package. Install it with: pip install rfdetr") from exc
+        if args.device == "cuda" and args.half:
+            print("[info] RF-DETR manages precision internally; --half is ignored for this model")
+        return detection_model, get_prediction, get_sliced_prediction
+
+    detect = load_detector(args.cfg, args.weights, args.input_size, args.device, args.half)
+
+    class PeopleRPeopleSahiModel(DetectionModel):
+        """Expose the existing Darknet detector through SAHI's model interface."""
+
+        def set_model(self, model, **kwargs):
+            self.model = model
+
+        def load_model(self):
+            if self.model is None:
+                raise RuntimeError("People-R-People detector was not provided")
+
+        def perform_inference(self, image):
+            # SAHI passes RGB arrays; the existing OpenCV wrapper accepts BGR.
+            self._original_predictions = self.model(cv2.cvtColor(image, cv2.COLOR_RGB2BGR),
+                                                    self.confidence_threshold, args.nms)
+
+        def _create_object_prediction_list_from_original_predictions(
+                self, shift_amount_list=None, full_shape_list=None):
+            boxes, scores, class_ids = self._original_predictions
+            shift_amount = (shift_amount_list or [[0, 0]])[0]
+            full_shape = (full_shape_list or [None])[0]
+            predictions = []
+            for box, score, class_id in zip(boxes, scores, class_ids):
+                if int(class_id) != PERSON_ID:
+                    continue
+                predictions.append(ObjectPrediction(
+                    bbox=box.tolist(),
+                    category_id=0,
+                    category_name="person",
+                    score=float(score),
+                    shift_amount=shift_amount,
+                    full_shape=full_shape,
+                ))
+            self._object_prediction_list_per_image = [predictions]
+
+    detection_model = PeopleRPeopleSahiModel(
+        model=detect,
+        device="cuda:0" if args.device == "cuda" else "cpu",
+        confidence_threshold=args.conf,
+        category_mapping={"0": "person"},
+    )
+    return detection_model, get_prediction, get_sliced_prediction
 
 
-def draw(frame, tracks, frame_idx, fps):
-    n = 0 if tracks is None else len(tracks)
-    for t in (tracks if n else []):
-        x1, y1, x2, y2 = map(int, t[:4])
-        tid, score = int(t[4]), float(t[5])
-        c = BOX_COLOR
-        cv2.rectangle(frame, (x1, y1), (x2, y2), c, 2)
-        cv2.putText(frame, f"ID {tid}", (x1, max(y1 - 6, 12)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, c, 2)
-    hud = f"Persons: {n}   FPS: {fps:.1f}   frame {frame_idx}"
-    cv2.rectangle(frame, (0, 0), (12 + 15 * len(hud), 42), (0, 0, 0), -1)
-    cv2.putText(frame, hud, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+def run_sahi_detection(detection_model, get_prediction, get_sliced_prediction, frame_bgr, args):
+    """Run SAHI full-frame or sliced inference and return tracker-format person boxes."""
+    frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+    if args.sahi:
+        result = get_sliced_prediction(
+            frame_rgb,
+            detection_model,
+            slice_height=args.slice_size,
+            slice_width=args.slice_size,
+            overlap_height_ratio=args.slice_overlap,
+            overlap_width_ratio=args.slice_overlap,
+            postprocess_type="GREEDYNMM",
+            postprocess_match_metric="IOU",
+            postprocess_match_threshold=args.nms,
+            verbose=0,
+        )
+    else:
+        result = get_prediction(frame_rgb, detection_model, verbose=0)
+
+    rows = []
+    for prediction in result.object_prediction_list:
+        if prediction.category.name.lower() not in {"person", "people", "pedestrian"}:
+            continue
+        x1, y1, x2, y2 = prediction.bbox.to_xyxy()
+        rows.append([x1, y1, x2, y2, prediction.score.value, 0])
+    return np.asarray(rows, dtype=np.float32).reshape(-1, 6)
+
+
+def draw(frame, people_count):
+    x0, y0 = 18, 18
+    panel_w, panel_h, radius = 182, 88, 14
+    x1, y1 = min(x0 + panel_w, frame.shape[1] - 1), min(y0 + panel_h, frame.shape[0] - 1)
+    if x1 <= x0 or y1 <= y0:
+        return frame
+    card = frame[y0:y1, x0:x1].copy()
+    overlay = card.copy()
+    h, w = overlay.shape[:2]
+    radius = min(radius, w // 2, h // 2)
+    bg = (30, 34, 39)  # dark slate, BGR
+    cv2.rectangle(overlay, (radius, 0), (w - radius, h - 1), bg, -1)
+    cv2.rectangle(overlay, (0, radius), (w - 1, h - radius), bg, -1)
+    for center in ((radius, radius), (w - radius - 1, radius),
+                   (radius, h - radius - 1), (w - radius - 1, h - radius - 1)):
+        cv2.circle(overlay, center, radius, bg, -1, cv2.LINE_AA)
+    cv2.addWeighted(overlay, 0.88, card, 0.12, 0, card)
+    cv2.rectangle(card, (0, 0), (w - 1, h - 1), (75, 170, 145), 1, cv2.LINE_AA)
+
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    cv2.putText(card, "PEOPLE", (14, 23), font, 0.48, (190, 202, 207), 1, cv2.LINE_AA)
+    cv2.putText(card, str(people_count), (13, 72), font, 1.65, (105, 235, 185), 2, cv2.LINE_AA)
+    frame[y0:y1, x0:x1] = card
     return frame
 
 
@@ -262,6 +398,10 @@ def draw(frame, tracks, frame_idx, fps):
 def main():
     sys.stdout.reconfigure(line_buffering=True)  # show progress immediately even when piped to a log
     args = parse_args()
+    if args.sahi and (args.slice_size < 1 or not 0 <= args.slice_overlap < 1):
+        raise SystemExit("--slice-size must be positive and --slice-overlap must be in [0, 1)")
+    if args.count_update_interval <= 0:
+        raise SystemExit("--count-update-interval must be greater than zero")
     device = args.device
     src = int(args.source) if args.source.isdigit() else args.source
     live = is_stream(src)
@@ -276,13 +416,24 @@ def main():
     print(f"[info] source={'stream' if live else 'file'}  display={mode}  device={device}")
 
     # ---- detector ----
-    model = load_detector(args.cfg, args.weights, args.input_size, device, args.half)
-    if device == "cuda":
+    sahi_model = sahi_functions = None
+    if args.model == "rfdetr" or args.sahi:
+        sahi_model, get_prediction, get_sliced_prediction = load_sahi_detector(args)
+        sahi_functions = (get_prediction, get_sliced_prediction)
+        detector_label = (f"RF-DETR{args.rfdetr_variant} ({Path(args.rfdetr_weights).name})"
+                          if args.model == "rfdetr" else Path(args.weights).name)
+    else:
+        model = load_detector(args.cfg, args.weights, args.input_size, device, args.half)
+        detector_label = Path(args.weights).name
+    if device == "cuda" and args.model == "prp":
         import torch
         backend = f"torch cuda ({torch.cuda.get_device_name(0)}){' fp16' if args.half else ''}"
+    elif args.model == "rfdetr":
+        backend = f"RF-DETR {'cuda' if device == 'cuda' else 'cpu'}"
     else:
         backend = "opencv dnn cpu"
-    print(f"[info] detector: {Path(args.weights).name}  input {args.input_size}  {backend}")
+    tile_label = f"  SAHI tiles {args.slice_size}px / overlap {args.slice_overlap:.0%}" if args.sahi else ""
+    print(f"[info] detector: {detector_label}  {backend}{tile_label}")
 
 
     # ---- input ----
@@ -309,9 +460,9 @@ def main():
         use_cmc=True,
         cmc_method=args.cmc,
         frame_rate=int(round(src_fps)),
-        track_high_thresh=max(args.conf, 0.25),
+        track_high_thresh=max(args.conf, 0.1),
         track_low_thresh=0.1,
-        new_track_thresh=max(args.conf, 0.3),
+        new_track_thresh=max(args.conf, 0.1),
         track_buffer=args.track_buffer,
         match_thresh=0.8,
     )
@@ -326,16 +477,34 @@ def main():
 
     web = MJPEGServer(args.host, args.port) if mode == "web" else None
     if mode == "window":
-        cv2.namedWindow("People-R-People + BoT-SORT", cv2.WINDOW_NORMAL)
+        cv2.namedWindow("Crowd Count", cv2.WINDOW_NORMAL)
+        if args.fullscreen:
+            cv2.setWindowProperty("Crowd Count", cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+        else:
+            initial_scale = min(1.0, args.max_width / w)
+            cv2.resizeWindow("Crowd Count", int(w * initial_scale), int(h * initial_scale))
 
     frame_idx, fps, t_prev = 0, 0.0, time.time()
+    recent_counts = deque(maxlen=20)
+    displayed_people = None
+    last_count_update = 0.0
     try:
         while True:
             frame_idx += 1
-            dets = detect_persons(model, frame, args.conf, args.nms)
+            if sahi_model is not None:
+                dets = run_sahi_detection(sahi_model, *sahi_functions, frame, args)
+            else:
+                dets = detect_persons(model, frame, args.conf, args.nms)
             tracks = tracker.update(dets, frame)  # -> [x1,y1,x2,y2,id,conf,cls,det_idx]
+            frame_people = 0 if tracks is None else len(tracks)
+            recent_counts.append(frame_people)
+            # Median suppresses short-lived count spikes and drops while following sustained changes.
+            stable_people = int(median(recent_counts) + 0.5)
 
             now = time.time()
+            if displayed_people is None or now - last_count_update >= args.count_update_interval:
+                displayed_people = stable_people
+                last_count_update = now
             fps = 0.9 * fps + 0.1 * (1.0 / max(now - t_prev, 1e-6)) if frame_idx > 1 else 0.0
             t_prev = now
 
@@ -344,21 +513,21 @@ def main():
                     x1, y1, x2, y2 = map(int, t[:4])
                     mot_file.write(f"{frame_idx},{int(t[4])},{x1},{y1},{x2 - x1},{y2 - y1},{float(t[5]):.3f},-1,-1,-1\n")
 
-            vis = draw(frame, tracks, frame_idx, fps)
+            vis = draw(frame, displayed_people)
             if writer is not None:
                 writer.write(vis)
             if mode != "none":
-                if vis.shape[1] > args.max_width:
+                if (mode == "web" or (mode == "window" and not args.fullscreen)) and vis.shape[1] > args.max_width:
                     s = args.max_width / vis.shape[1]
                     vis = cv2.resize(vis, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
                 if web:
                     web.update(vis)
                 else:
-                    cv2.imshow("People-R-People + BoT-SORT", vis)
+                    cv2.imshow("Crowd Count", vis)
                     if cv2.waitKey(1) & 0xFF == ord("q"):
                         break
             elif frame_idx % 50 == 0:
-                print(f"frame {frame_idx}  persons {0 if tracks is None else len(tracks)}  fps {fps:.1f}")
+                print(f"People: {displayed_people}")
 
             # next frame: newest one for streams (drops stale frames), sequential for files
             if live:
